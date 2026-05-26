@@ -60,13 +60,33 @@ def default_compute_score(
         from . import math_dapo
 
         res = math_dapo.compute_score(solution_str, ground_truth)
+    elif data_source in ['haizhongzheng/DAPO-Math-17K-cleaned']:
+        # from . import math
+
+        # res = math.compute_score(solution_str, ground_truth)
+        # [Optional] Math-Verify Integration
+        # For enhanced accuracy, consider utilizing Math-Verify (https://github.com/huggingface/Math-Verify).
+        # Note: Math-Verify needs to be manually installed via pip: `pip install math-verify`.
+        # To use it, override the `compute_score` function with the following implementation:
+
+        from . import latex_math
+        res = latex_math.compute_score("prompt_str", solution_str, ground_truth)
     elif data_source in [
         "numina_aops_forum",
         "numina_synthetic_math",
         "numina_amc_aime",
         "numina_synthetic_amc",
+        "HuggingFaceH4/aime_2024",
+        "HuggingFaceH4/aime_2024_x4",
+        "yentinglin/aime_2025",
+        "yentinglin/aime_2025_x4",
+        "math-ai/olympiadbench",
+        "math-ai/minervamath",
+        "HuggingFaceH4/MATH-500",
+        "AI-MO/aimo-validation-amc",
+        "math-ai/amc23",
         "numina_cn_k12",
-        "numina_olympiads",
+        "numina_olympiads", 'dapo_math'
     ]:
         from . import prime_math
 

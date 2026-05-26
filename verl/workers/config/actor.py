@@ -74,7 +74,8 @@ class PolicyLossConfig(BaseConfig):
     The inheritance from BaseConfig provides omegaconf.DictConfig-like interface for a dataclass config.
 
     Args:
-        loss_mode (str): Loss function mode. Options: 'vanilla', 'clip-cov', 'kl-cov', 'gpg'.
+        loss_mode (str): Loss function mode. Options include 'vanilla', 'clip-cov', 'kl-cov', 'gpg',
+            'm2po', 'minpro', and 'gdi_guided'.
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.
@@ -89,6 +90,13 @@ class PolicyLossConfig(BaseConfig):
     clip_cov_ub: float = 5.0
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
+    m2_budget: Optional[float] = None
+    m2_min_clip_low: Optional[float] = 0.3
+    m2_min_clip_high: Optional[float] = 0.5
+    gdi_save_reference: bool = False
+    gdi_margin: float = 0.0
+    gdi_max_mask_ratio: float = 0.2
+    gdi_min_tokens_to_keep: int = 1
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
 
@@ -176,6 +184,8 @@ class ActorConfig(BaseConfig):
     rollout_n: int = MISSING  # must be override by sampling config
     model_config: HFModelConfig = field(default_factory=BaseConfig)
     router_replay: RouterReplayConfig = field(default_factory=RouterReplayConfig)
+    record_training_dynamics: bool = False
+    save_batch_dir: Optional[str] = None
 
     # Store global batch info for loss aggregation:
     # dp_size: data parallel size

@@ -19,6 +19,7 @@ Single Process Actor
 
 import logging
 import os
+from copy import deepcopy
 
 import torch
 from torch import nn
@@ -27,7 +28,14 @@ from torch.distributed.tensor import DTensor
 
 import verl.utils.torch_functional as verl_F
 from verl import DataProto
-from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.core_algos import (
+    agg_loss,
+    build_gdi_token_loss_weights,
+    compute_gdi_from_update_weight,
+    compute_policy_loss_no_clip,
+    get_policy_loss_fn,
+    kl_penalty,
+)
 from verl.utils.attention_utils import index_first_axis, pad_input, rearrange, unpad_input
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
@@ -514,6 +522,14 @@ class DataParallelPPOActor(BasePPOActor):
 
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         pad_token_id = data.meta_info.get("pad_token_id", 0)
+        global_steps = data.meta_info.get("global_steps", 0)
+        do_replay = data.meta_info.get("do_replay", False)
+        has_source_global_steps = "global_steps" in data.batch.keys()
+        record_training_dynamics = self.config.get("record_training_dynamics", False)
+        save_batch_dir = self.config.get("save_batch_dir", None)
+        gdi_save_reference = self.config.policy_loss.get("gdi_save_reference", False)
+        if record_training_dynamics and save_batch_dir is not None:
+            os.makedirs(save_batch_dir, exist_ok=True)
 
         select_keys = [
             "responses",
@@ -524,6 +540,8 @@ class DataParallelPPOActor(BasePPOActor):
             "old_log_probs",
             "advantages",
         ]
+        if "entropys" in data.batch.keys():
+            select_keys.append("entropys")
         if self.use_prefix_grouper and "prompts" in data.batch.keys():
             select_keys.append("prompts")
         if self.config.use_kl_loss:
@@ -535,6 +553,12 @@ class DataParallelPPOActor(BasePPOActor):
         # Include rollout_log_probs for computing rollout_corr metrics in bypass mode
         if "rollout_log_probs" in data.batch.keys():
             select_keys.append("rollout_log_probs")
+        for optional_key in ("ref_update_weight", "ref_gradient_mass", "ref_gdi"):
+            if optional_key in data.batch.keys():
+                select_keys.append(optional_key)
+        for optional_key in ("global_steps", "global_token_num", "do_replay"):
+            if optional_key in data.batch.keys():
+                select_keys.append(optional_key)
 
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
         non_tensor_select_keys = []
@@ -544,6 +568,8 @@ class DataParallelPPOActor(BasePPOActor):
             non_tensor_select_keys.append("uid")
 
         data = data.select(batch_keys=select_keys, non_tensor_batch_keys=non_tensor_select_keys)
+        data.meta_info["global_steps"] = global_steps
+        data.meta_info["do_replay"] = do_replay
 
         # Split to make minibatch iterator for updating the actor
         # See PPO paper for details. https://arxiv.org/abs/1707.06347
@@ -555,7 +581,9 @@ class DataParallelPPOActor(BasePPOActor):
             "actor/pg_loss": 0.0,
             "actor/kl_loss": 0.0,
         }
-        for _ in range(self.config.ppo_epochs):
+        gdi_reference_batches = []
+        for epoch_idx in range(self.config.ppo_epochs):
+            saved_micro_batches = []
             for batch_idx, mini_batch in enumerate(mini_batches):
                 if self.config.use_dynamic_bsz:
                     max_token_len = self.config.ppo_max_token_len_per_gpu * self.ulysses_sequence_parallel_size
@@ -581,7 +609,7 @@ class DataParallelPPOActor(BasePPOActor):
                     entropy_coeff = self.config.entropy_coeff
                     loss_agg_mode = self.config.loss_agg_mode
 
-                    calculate_entropy = self.config.calculate_entropy or (entropy_coeff != 0)
+                    calculate_entropy = self.config.calculate_entropy or (entropy_coeff != 0) or record_training_dynamics
 
                     if self.config.use_dynamic_bsz:
                         loss_scale_factor = response_mask.shape[0] / self.config.ppo_mini_batch_size
@@ -594,12 +622,20 @@ class DataParallelPPOActor(BasePPOActor):
                     )
                     log_prob = outputs["log_probs"]
                     entropy = outputs["entropys"] if calculate_entropy else None
+                    update_weight_storage = []
+                    if record_training_dynamics or gdi_save_reference:
+                        log_prob.retain_grad()
+
+                        def extract_update_weight_hook(grad):
+                            update_weight_storage.append(grad.detach().float().cpu().abs())
+
+                        log_prob.register_hook(extract_update_weight_hook)
 
                     # for fully_async_policy
                     if hasattr(self.config, "use_rollout_log_probs") and self.config.use_rollout_log_probs:
                         old_log_prob = model_inputs["old_log_probs"]
                     else:
-                        if on_policy:
+                        if on_policy and not do_replay and not has_source_global_steps:
                             old_log_prob = log_prob.detach()
                         else:
                             old_log_prob = model_inputs["old_log_probs"]
@@ -616,15 +652,53 @@ class DataParallelPPOActor(BasePPOActor):
                     policy_loss_fn = get_policy_loss_fn(loss_mode)
 
                     # Compute policy loss (any function is expected to return 2 values)
-                    pg_loss, pg_metrics = policy_loss_fn(
-                        old_log_prob=old_log_prob,
-                        log_prob=log_prob,
-                        advantages=advantages,
-                        response_mask=response_mask,
-                        loss_agg_mode=loss_agg_mode,
-                        config=self.config,
-                        rollout_is_weights=rollout_is_weights,
-                    )
+                    if loss_mode == "gdi_guided":
+                        probe_loss, probe_metrics = compute_policy_loss_no_clip(
+                            old_log_prob=old_log_prob,
+                            log_prob=log_prob,
+                            advantages=advantages,
+                            response_mask=response_mask,
+                            loss_agg_mode=loss_agg_mode,
+                            config=self.config,
+                            rollout_is_weights=rollout_is_weights,
+                        )
+                        probe_grad = torch.autograd.grad(
+                            probe_loss,
+                            log_prob,
+                            retain_graph=True,
+                            create_graph=False,
+                        )[0]
+                        ref_update_weight = model_inputs.get("ref_update_weight", None)
+                        ref_gdi = model_inputs.get("ref_gdi", None)
+                        gdi_loss_weights, gdi_metrics = build_gdi_token_loss_weights(
+                            probe_update_weight=probe_grad.detach().abs(),
+                            response_mask=response_mask,
+                            config=self.config,
+                            ref_update_weight=ref_update_weight,
+                            ref_gdi=ref_gdi,
+                        )
+                        pg_loss, pg_metrics = policy_loss_fn(
+                            old_log_prob=old_log_prob,
+                            log_prob=log_prob,
+                            advantages=advantages,
+                            response_mask=response_mask,
+                            loss_agg_mode=loss_agg_mode,
+                            config=self.config,
+                            rollout_is_weights=rollout_is_weights,
+                            gdi_loss_weights=gdi_loss_weights,
+                        )
+                        micro_batch_metrics.update(probe_metrics)
+                        micro_batch_metrics.update(gdi_metrics)
+                    else:
+                        pg_loss, pg_metrics = policy_loss_fn(
+                            old_log_prob=old_log_prob,
+                            log_prob=log_prob,
+                            advantages=advantages,
+                            response_mask=response_mask,
+                            loss_agg_mode=loss_agg_mode,
+                            config=self.config,
+                            rollout_is_weights=rollout_is_weights,
+                        )
                     micro_batch_metrics.update(pg_metrics)
 
                     # Skip if using bypass_mode loss (metrics already computed in pg_metrics)
@@ -670,11 +744,71 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         loss.backward()
 
+                    if record_training_dynamics and update_weight_storage:
+                        update_weight = update_weight_storage[-1]
+
+                        if save_batch_dir is not None:
+                            # Build a fresh TensorDict: deepcopy(micro_batch) may stay locked and
+                            # reject __setitem__ on new keys (tensordict >= 0.5).
+                            save_batch_tensors = {
+                                key: value.detach().cpu().clone() for key, value in micro_batch.batch.items()
+                            }
+                            save_batch_tensors["new_log_probs"] = log_prob.detach().cpu()
+                            if entropy is not None:
+                                save_batch_tensors["new_entropys"] = entropy.detach().cpu()
+                            save_batch_tensors["update_weight"] = (
+                                update_weight.clone() if isinstance(update_weight, torch.Tensor) else update_weight
+                            )
+                            save_non_tensor = (
+                                {key: deepcopy(value) for key, value in micro_batch.non_tensor_batch.items()}
+                                if micro_batch.non_tensor_batch is not None
+                                else {}
+                            )
+                            saved_micro_batch = DataProto.from_dict(
+                                tensors=save_batch_tensors,
+                                non_tensors=save_non_tensor,
+                                meta_info={
+                                    "global_steps": global_steps,
+                                    "do_replay": do_replay,
+                                    "ppo_epoch": epoch_idx,
+                                },
+                            )
+                            saved_micro_batches.append(saved_micro_batch)
+
+                    if gdi_save_reference and update_weight_storage and epoch_idx == 0:
+                        update_weight = update_weight_storage[-1]
+                        update_weight_device = update_weight.to(response_mask.device)
+                        ref_gdi_value = compute_gdi_from_update_weight(update_weight_device, response_mask).detach().cpu()
+                        ref_total = (update_weight_device * response_mask.float()).sum().clamp_min(1e-12)
+                        ref_gradient_mass = (update_weight_device * response_mask.float() / ref_total).cpu()
+                        gdi_reference_batches.append(
+                            DataProto.from_single_dict(
+                                {
+                                    "ref_update_weight": update_weight.cpu(),
+                                    "ref_gradient_mass": ref_gradient_mass,
+                                    "ref_gdi": torch.full(
+                                        (response_mask.shape[0],),
+                                        float(ref_gdi_value.item()),
+                                        dtype=torch.float32,
+                                    ),
+                                }
+                            )
+                        )
+
                     metrics["actor/pg_loss"] += pg_loss.detach().item() * loss_scale_factor
                     append_to_dict(metrics, micro_batch_metrics)
 
                 grad_norm = self._optimizer_step()
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                 append_to_dict(metrics, mini_batch_metrics)
+            if record_training_dynamics and save_batch_dir is not None and saved_micro_batches:
+                save_batch = DataProto.concat(saved_micro_batches)
+                rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+                save_path = os.path.join(
+                    save_batch_dir, f"global_steps_{global_steps}_ppo_epoch_{epoch_idx}_rank_{rank}.pkl"
+                )
+                save_batch.save_to_disk(save_path)
         self.actor_optimizer.zero_grad()
+        if gdi_reference_batches:
+            return metrics, DataProto.concat(gdi_reference_batches)
         return metrics

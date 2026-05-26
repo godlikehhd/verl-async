@@ -1367,6 +1367,309 @@ def compute_policy_loss_vanilla(
     return pg_loss, pg_metrics
 
 
+def compute_gdi_from_update_weight(
+    update_weight: torch.Tensor,
+    response_mask: torch.Tensor,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Compute batch-level Gradient Dominance Index from token update magnitudes."""
+    weights = update_weight.detach().float().abs() * response_mask.float()
+    num_tokens = response_mask.float().sum().clamp_min(1.0)
+    total_weight = weights.sum()
+    if bool(total_weight <= eps):
+        return torch.zeros((), device=update_weight.device, dtype=torch.float32)
+
+    mass = weights / (total_weight + eps)
+    n_eff = 1.0 / (mass.pow(2).sum() + eps)
+    return 1.0 - n_eff / num_tokens
+
+
+def compute_policy_loss_no_clip(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Unclipped policy loss used as the GDI probe objective."""
+    assert config is not None
+    assert not isinstance(config, AlgoConfig)
+
+    negative_approx_kl = torch.clamp(log_prob - old_log_prob, min=-20.0, max=20.0)
+    ratio = torch.exp(negative_approx_kl)
+    ppo_kl = verl_F.masked_mean(-negative_approx_kl, response_mask)
+
+    pg_losses = -advantages * ratio
+    if rollout_is_weights is not None:
+        pg_losses = pg_losses * rollout_is_weights
+
+    pg_loss = agg_loss(
+        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
+    )
+    pg_metrics = {
+        "actor/ppo_kl": ppo_kl.detach().item(),
+        "gdi/probe_loss": pg_loss.detach().item(),
+    }
+    return pg_loss, pg_metrics
+
+
+def build_gdi_token_loss_weights(
+    probe_update_weight: torch.Tensor,
+    response_mask: torch.Tensor,
+    config: Optional[ActorConfig] = None,
+    ref_update_weight: torch.Tensor | None = None,
+    ref_gdi: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Build token loss weights that suppress top probe-gradient contributors when GDI drifts high."""
+    assert config is not None
+    policy_loss_config = config.policy_loss
+    margin = float(policy_loss_config.get("gdi_margin", 0.0))
+    max_mask_ratio = float(policy_loss_config.get("gdi_max_mask_ratio", 0.2))
+    min_tokens_to_keep = int(policy_loss_config.get("gdi_min_tokens_to_keep", 1))
+
+    with torch.no_grad():
+        valid_mask = response_mask.bool()
+        loss_weights = torch.ones_like(response_mask, dtype=torch.float32)
+        curr_gdi = compute_gdi_from_update_weight(probe_update_weight, response_mask)
+
+        if ref_gdi is not None:
+            target_gdi = ref_gdi.detach().float()
+            target_gdi = target_gdi[torch.isfinite(target_gdi)].mean() if target_gdi.numel() > 0 else curr_gdi
+        elif ref_update_weight is not None:
+            target_gdi = compute_gdi_from_update_weight(ref_update_weight, response_mask)
+        else:
+            target_gdi = curr_gdi
+
+        valid_tokens = int(valid_mask.sum().item())
+        masked_tokens = 0
+        if valid_tokens > min_tokens_to_keep and bool(curr_gdi > target_gdi + margin):
+            denom = max(float(1.0 - target_gdi.detach().item()), 1e-6)
+            excess = max(float((curr_gdi - target_gdi - margin).detach().item()), 0.0)
+            mask_ratio = min(max_mask_ratio, excess / denom * max_mask_ratio)
+            masked_tokens = min(int(valid_tokens * mask_ratio), valid_tokens - min_tokens_to_keep)
+            if masked_tokens > 0:
+                flat_scores = (probe_update_weight.detach().float().abs() * response_mask.float()).flatten()
+                valid_flat_indices = torch.nonzero(valid_mask.flatten(), as_tuple=False).flatten()
+                valid_scores = flat_scores[valid_flat_indices]
+                top_indices = torch.topk(valid_scores, k=masked_tokens, largest=True).indices
+                masked_flat_indices = valid_flat_indices[top_indices]
+                loss_weights.flatten()[masked_flat_indices] = 0.0
+
+        metrics = {
+            "gdi/current": curr_gdi.detach().item(),
+            "gdi/reference": target_gdi.detach().item(),
+            "gdi/masked_tokens": masked_tokens,
+            "gdi/mask_ratio": float(masked_tokens / max(valid_tokens, 1)),
+        }
+    return loss_weights, metrics
+
+
+@register_policy_loss("gdi_guided")
+def compute_policy_loss_gdi_guided(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    gdi_loss_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """PPO-style loss with an externally computed GDI-guided token mask."""
+    pg_loss, pg_metrics = compute_policy_loss_vanilla(
+        old_log_prob=old_log_prob,
+        log_prob=log_prob,
+        advantages=advantages,
+        response_mask=response_mask if gdi_loss_weights is None else response_mask * gdi_loss_weights,
+        loss_agg_mode=loss_agg_mode,
+        config=config,
+        rollout_is_weights=rollout_is_weights,
+    )
+    return pg_loss, pg_metrics
+
+
+def _solve_tau_from_sorted_delta2(sorted_delta2: torch.Tensor, target_sum: float) -> tuple[float, float]:
+    """Solve tau for sum_i min(delta_i^2, tau^2) ~= target_sum."""
+    if sorted_delta2.numel() == 0:
+        return float("inf"), 0.0
+
+    total = float(sorted_delta2.sum().item())
+    n = sorted_delta2.numel()
+    if target_sum >= total - 1e-12:
+        return float("inf"), total / n
+    if target_sum <= 1e-12:
+        return 0.0, 0.0
+
+    csum = torch.cumsum(sorted_delta2, dim=0)
+    for k in range(n):
+        left_sum = float(csum[k].item())
+        rest = n - k - 1
+        breakpoint = float(sorted_delta2[k].item()) - 1e-12
+        if breakpoint * rest + left_sum >= target_sum - 1e-12:
+            if k == 0:
+                return 0.0, 0.0
+            tau2 = max(float(sorted_delta2[k - 1].item()) - 1e-12, 0.0)
+            m2_after = (tau2 * (rest + 1) + float(csum[k - 1].item())) / n
+            return tau2**0.5, m2_after
+
+    return float("inf"), total / n
+
+
+def _get_m2po_harmful_delta_sq(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Return squared log-prob deltas for tokens whose ratio moves in the advantage-improving direction."""
+    mask = response_mask.bool()
+    delta = old_log_prob - log_prob
+    ratio = torch.exp(torch.clamp(log_prob - old_log_prob, min=-20.0, max=20.0))
+
+    harmful_pos = (advantages > 0) & (ratio > 1.0 + 1e-12) & mask
+    harmful_neg = (advantages < 0) & (ratio < 1.0 - 1e-12) & mask
+    harmful_mask = harmful_pos | harmful_neg
+    return delta.pow(2)[harmful_mask]
+
+
+def _compute_m2po_clip_ranges(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    m2_budget: float,
+) -> tuple[float, float, float, float]:
+    """Compute asymmetric PPO clip ranges from an M2 budget."""
+    assert m2_budget is not None, "m2_budget must be set for policy_loss.loss_mode='m2po'."
+
+    harmful_delta_sq = _get_m2po_harmful_delta_sq(old_log_prob, log_prob, advantages, response_mask)
+    token_num = harmful_delta_sq.numel()
+    if token_num == 0:
+        return 1.0, float("inf"), 0.0, 0.0
+
+    m2_now = float(harmful_delta_sq.mean().detach().item())
+    if m2_now <= m2_budget + 1e-12:
+        return 1.0, float("inf"), m2_now, m2_now
+
+    sorted_delta_sq, _ = torch.sort(harmful_delta_sq)
+    tau, m2_after = _solve_tau_from_sorted_delta2(sorted_delta_sq, m2_budget * float(token_num))
+    if tau == float("inf"):
+        return 1.0, float("inf"), m2_now, m2_after
+
+    lower_bound = float(torch.exp(torch.tensor(-tau, device=log_prob.device)).item())
+    upper_bound = float(torch.exp(torch.tensor(tau, device=log_prob.device)).item())
+    return lower_bound, upper_bound, m2_now, m2_after
+
+
+@register_policy_loss("m2po")
+def compute_policy_loss_m2po(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """M2PO: choose PPO clip ranges from a squared-log-ratio budget on harmful tokens."""
+    assert config is not None
+    assert not isinstance(config, AlgoConfig)
+
+    policy_loss_config = config.policy_loss
+    m2_budget = policy_loss_config.get("m2_budget", None)
+    min_clip_low = policy_loss_config.get("m2_min_clip_low", 0.3)
+    min_clip_high = policy_loss_config.get("m2_min_clip_high", 0.5)
+
+    lower_bound, upper_bound, m2_before, m2_after = _compute_m2po_clip_ranges(
+        old_log_prob=old_log_prob,
+        log_prob=log_prob,
+        advantages=advantages,
+        response_mask=response_mask,
+        m2_budget=m2_budget,
+    )
+    cliprange_low = 1.0 - lower_bound
+    cliprange_high = upper_bound - 1.0
+    if min_clip_low is not None:
+        cliprange_low = max(float(min_clip_low), cliprange_low)
+    if min_clip_high is not None:
+        cliprange_high = max(float(min_clip_high), cliprange_high)
+
+    negative_approx_kl = torch.clamp(log_prob - old_log_prob, min=-20.0, max=20.0)
+    ratio = torch.exp(negative_approx_kl)
+    ppo_kl = verl_F.masked_mean(-negative_approx_kl, response_mask)
+
+    pg_losses1 = -advantages * ratio
+    pg_losses2 = -advantages * torch.clamp(ratio, 1 - cliprange_low, 1 + cliprange_high)
+    pg_losses = torch.maximum(pg_losses1, pg_losses2)
+    pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), response_mask)
+
+    if rollout_is_weights is not None:
+        pg_losses = pg_losses * rollout_is_weights
+
+    pg_loss = agg_loss(
+        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
+    )
+    pg_metrics = {
+        "actor/pg_clipfrac": pg_clipfrac.detach().item(),
+        "actor/ppo_kl": ppo_kl.detach().item(),
+        "actor/pg_clipfrac_lower": torch.tensor(0.0, device=log_prob.device).item(),
+        "m2po/clip_low": float(cliprange_low),
+        "m2po/clip_high": float(cliprange_high),
+        "m2po/m2": float(m2_before),
+        "m2po/m2_after": float(m2_after),
+        "m2po/m2_budget": float(m2_budget),
+    }
+    return pg_loss, pg_metrics
+
+
+@register_policy_loss("minpro")
+def compute_policy_loss_minpro(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """MinPRO: PPO-style loss using a prefix-min adjusted importance ratio."""
+    assert config is not None
+    assert not isinstance(config, AlgoConfig)
+
+    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else config.clip_ratio
+    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else config.clip_ratio
+
+    negative_approx_kl = torch.clamp(log_prob - old_log_prob, min=-20.0, max=20.0)
+    ratio = torch.exp(negative_approx_kl)
+    ppo_kl = verl_F.masked_mean(-negative_approx_kl, response_mask)
+
+    # Padding tokens must not participate in the prefix minimum.
+    valid_ratio = torch.where(response_mask.bool(), ratio, torch.ones_like(ratio))
+    cummin_ratio, _ = torch.cummin(valid_ratio, dim=-1)
+    prefix_min_ratio = torch.cat([torch.ones_like(ratio[:, :1]), cummin_ratio[:, :-1]], dim=-1)
+    adjusted_ratio = prefix_min_ratio * ratio
+    clipped_adjusted_ratio = torch.clamp(adjusted_ratio, 1 - clip_ratio_low, 1 + clip_ratio_high)
+
+    # Stop-gradient follows MinPRO's prefix-adjusted surrogate objective.
+    pg_losses = -clipped_adjusted_ratio.detach() * advantages * log_prob
+    pg_clipfrac = verl_F.masked_mean((adjusted_ratio != clipped_adjusted_ratio).float(), response_mask)
+
+    if rollout_is_weights is not None:
+        pg_losses = pg_losses * rollout_is_weights
+
+    pg_loss = agg_loss(
+        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
+    )
+    pg_metrics = {
+        "actor/pg_clipfrac": pg_clipfrac.detach().item(),
+        "actor/ppo_kl": ppo_kl.detach().item(),
+        "actor/pg_clipfrac_lower": torch.tensor(0.0, device=log_prob.device).item(),
+    }
+    return pg_loss, pg_metrics
+
+
 @register_policy_loss("dppo_tv")
 def compute_policy_loss_dppo_tv(
     old_log_prob: torch.Tensor,

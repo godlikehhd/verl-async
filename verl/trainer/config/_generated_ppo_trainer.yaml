@@ -78,6 +78,13 @@ actor_rollout_ref:
       clip_cov_ub: 5.0
       kl_cov_ratio: 0.0002
       ppo_kl_coef: 0.1
+      m2_budget: null
+      m2_min_clip_low: 0.3
+      m2_min_clip_high: 0.5
+      gdi_save_reference: false
+      gdi_margin: 0.0
+      gdi_max_mask_ratio: 0.2
+      gdi_min_tokens_to_keep: 1
     clip_ratio_c: 3.0
     loss_agg_mode: token-mean
     loss_scale_factor: null
@@ -91,6 +98,8 @@ actor_rollout_ref:
     ppo_epochs: 1
     shuffle: false
     data_loader_seed: 42
+    record_training_dynamics: false
+    save_batch_dir: null
     checkpoint:
       _target_: verl.trainer.config.CheckpointConfig
       save_contents:
@@ -659,6 +668,15 @@ algorithm:
     weight_pow: 2.0
 trainer:
   balance_batch: true
+  do_replay: false
+  do_async: false
+  stale_steps: 0
+  staleness_window: 0
+  replay_sample_strategy: random
+  trajectory_pool_max_batches: 0
+  replay_batch_size: null
+  save_replay_buffer: null
+  collect_replay_buffer: null
   total_epochs: 30
   total_training_steps: null
   project_name: verl_examples

@@ -81,15 +81,15 @@ class DAPORewardManager(RewardManagerBase):
                 **extra_reward_kwargs,
             )
         else:
-            result = await self.loop.run_in_executor(
-                None,
-                lambda: self.compute_score(
-                    data_source=data_source,
-                    solution_str=response_str,
-                    ground_truth=ground_truth,
-                    extra_info=extra_info,
-                    **extra_reward_kwargs,
-                ),
+            # Keep synchronous reward functions on the Ray worker thread.
+            # math_verify uses signal.alarm() for timeout handling and raises in
+            # ThreadPoolExecutor threads, so do not offload compute_score here.
+            result = self.compute_score(
+                data_source=data_source,
+                solution_str=response_str,
+                ground_truth=ground_truth,
+                extra_info=extra_info,
+                **extra_reward_kwargs,
             )
 
         reward_extra_info = {}

@@ -384,15 +384,15 @@ class RateLimitedRewardManager(RewardManagerBase):
                 **extra_reward_kwargs,
             )
         else:
-            return await self.loop.run_in_executor(
-                None,
-                lambda: self.compute_score(
-                    data_source=data_source,
-                    solution_str=solution_str,
-                    ground_truth=ground_truth,
-                    extra_info=extra_info,
-                    **extra_reward_kwargs,
-                ),
+            # Keep synchronous reward functions on the Ray worker thread.
+            # math_verify uses signal.alarm() for timeout handling and raises in
+            # ThreadPoolExecutor threads, so do not offload compute_score here.
+            return self.compute_score(
+                data_source=data_source,
+                solution_str=solution_str,
+                ground_truth=ground_truth,
+                extra_info=extra_info,
+                **extra_reward_kwargs,
             )
 
     async def run_single(self, data: DataProto) -> dict:

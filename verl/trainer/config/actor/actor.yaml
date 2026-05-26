@@ -57,7 +57,7 @@ policy_loss:
   # # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
   _target_: verl.workers.config.PolicyLossConfig
 
-  # Loss function mode: vanilla / clip-cov / kl-cov /gpg from https://arxiv.org/abs/2505.22617
+  # Loss function mode: vanilla / clip-cov / kl-cov / gpg / m2po / minpro / gdi_guided
   loss_mode: "vanilla"
 
   # Ratio of tokens to be clipped for clip-cov loss
@@ -74,6 +74,27 @@ policy_loss:
 
   # KL divergence penalty coefficient
   ppo_kl_coef: 0.1
+
+  # M2 budget for policy_loss.loss_mode=m2po. Must be set when using M2PO
+  m2_budget: null
+
+  # Minimum lower-side PPO clip range for M2PO
+  m2_min_clip_low: 0.3
+
+  # Minimum upper-side PPO clip range for M2PO
+  m2_min_clip_high: 0.5
+
+  # Save token-level reference GDI signals from actor update back into replay buffers
+  gdi_save_reference: false
+
+  # Allowed current-vs-reference GDI slack before masking top probe-gradient tokens
+  gdi_margin: 0.0
+
+  # Maximum fraction of valid response tokens masked by gdi_guided loss
+  gdi_max_mask_ratio: 0.2
+
+  # Always keep at least this many valid response tokens unmasked
+  gdi_min_tokens_to_keep: 1
 
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
@@ -115,6 +136,12 @@ shuffle: false
 
 # The seed used to construct mini-batch
 data_loader_seed: 42
+
+# Whether to record token-level training dynamics during actor updates
+record_training_dynamics: false
+
+# Directory to save per-rank micro-batches with training dynamics. Only used when record_training_dynamics is true
+save_batch_dir: null
 
 # checkpoint configs
 checkpoint:

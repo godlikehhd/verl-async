@@ -1008,7 +1008,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             data.meta_info.setdefault("pad_token_id", self.tokenizer.pad_token_id)
             # perform training
             with Timer(name="update_policy", logger=None) as timer:
-                metrics = self.actor.update_policy(data=data)
+                update_output = self.actor.update_policy(data=data)
+                if isinstance(update_output, tuple):
+                    metrics, actor_batch = update_output
+                else:
+                    metrics, actor_batch = update_output, None
             delta_time = timer.last
             global_num_tokens = data.meta_info["global_token_num"]
             images_seqlens = data.meta_info.get("images_seqlens", None)
@@ -1027,7 +1031,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.actor_lr_scheduler.step()
 
             # TODO: here, we should return all metrics
-            output = DataProto(meta_info={"metrics": metrics})
+            output = DataProto(batch=actor_batch.batch if actor_batch is not None else None, meta_info={"metrics": metrics})
 
             output = output.to("cpu")
 

@@ -117,6 +117,33 @@ trainer:
   # Whether to balance batch sizes across distributed workers
   balance_batch: True
 
+  # Whether to train from replay trajectories instead of directly training the freshly generated batch
+  do_replay: False
+
+  # Whether to generate trajectories continuously and train on stale trajectories from the trajectory pool
+  do_async: False
+
+  # Target policy-data staleness in training steps. A value of 100 trains on trajectories from current_step - 100
+  stale_steps: 0
+
+  # Optional tolerance around the target stale step. 0 means exact global_step matching
+  staleness_window: 0
+
+  # Replay sampling strategy when multiple trajectory batches match the target staleness: random, fifo, or latest
+  replay_sample_strategy: random
+
+  # Maximum number of trajectory batches to keep in memory. 0 means unlimited
+  trajectory_pool_max_batches: 0
+
+  # Batch size used to split legacy replay buffers that do not contain trajectory_pool_batch_sizes metadata
+  replay_batch_size: null
+
+  # Whether to save the trajectory pool. null uses the trainer default: enabled for on-policy and async runs
+  save_replay_buffer: null
+
+  # Whether to collect freshly generated trajectories into the trajectory pool. null follows save_replay_buffer/async
+  collect_replay_buffer: null
+
   # Number of epochs in training
   total_epochs: 30
 
