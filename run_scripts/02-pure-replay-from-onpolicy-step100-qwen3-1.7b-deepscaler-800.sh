@@ -28,45 +28,77 @@ export WANDB_API_KEY=16b5bad0d1c1d68b959a024003969f9620561990
 WORLD_SIZE=1
 DATA_NAME=deepscaler
 RESUME_STEP=100
-# 与 01 脚本 total_training_steps 对齐：从 step 100 续训到 405
-TOTAL_TRAINING_STEPS=405
+# replay 阶段继续训练 300 个全局步，即把前 RESUME_STEP 步轨迹按顺序循环训练三轮；
+# trainer.total_training_steps 是绝对 global step。
+REPLAY_TRAINING_STEPS=300
+TOTAL_TRAINING_STEPS=$((RESUME_STEP + REPLAY_TRAINING_STEPS))
 
 # 阶段 1 on-policy 输出目录（轨迹池 + checkpoint 来源）
 ONPOLICY_DIR=/local_data/shares/yhe/checkpoints/onpolicy-stale0/Qwen3-1.7B-deepscaler-NODE1-onpolicy-stale0-800
-RESUME_CKPT="${ONPOLICY_DIR}/global_step_${RESUME_STEP}"
 SOURCE_REPLAY_BUFFER="${ONPOLICY_DIR}/replay_buffer_${RESUME_STEP}.pkl"
 
 MODEL_NAME=Qwen3-1.7B
 MODEL_PATH=/local_data/shares/models/models/Qwen/Qwen3-1.7B
 PROJECT_NAME=replay-from-onpolicy
-EXPERIMENT_NAME=${MODEL_NAME}-${DATA_NAME}-pure-replay-from-step${RESUME_STEP}
+EXPERIMENT_NAME=${MODEL_NAME}-${DATA_NAME}-pure-replay-from-step${RESUME_STEP}-replay${REPLAY_TRAINING_STEPS}-fifo
 OUTPUT_DIR=/local_data/shares/yhe/checkpoints/${PROJECT_NAME}/${EXPERIMENT_NAME}
 save_batch_dir=${OUTPUT_DIR}/ppo_batchs
 mkdir -p "${OUTPUT_DIR}" "${save_batch_dir}"
+RESUME_CKPT="${OUTPUT_DIR}/global_step_${RESUME_STEP}"
 
-if [[ ! -d "${RESUME_CKPT}/actor" ]]; then
-  echo "Missing checkpoint: ${RESUME_CKPT}/actor"
+SOURCE_CKPT="${ONPOLICY_DIR}/global_step_${RESUME_STEP}"
+if [[ ! -d "${SOURCE_CKPT}/actor" ]]; then
+  echo "Missing checkpoint: ${SOURCE_CKPT}/actor"
   echo "Run 01-onpolicy until save_freq hits step ${RESUME_STEP}, or set RESUME_CKPT manually."
   exit 1
 fi
 
+# 将 on-policy checkpoint 迁移到 replay 实验目录，优先硬链接，失败则复制
+if [[ ! -d "${RESUME_CKPT}/actor" ]]; then
+  echo "Migrating checkpoint ${SOURCE_CKPT} -> ${RESUME_CKPT}"
+  cp -al "${SOURCE_CKPT}" "${RESUME_CKPT}" 2>/dev/null || cp -a "${SOURCE_CKPT}" "${RESUME_CKPT}"
+fi
+
+# resume_path 依赖实验根目录下的 latest_checkpointed_iteration.txt；
+# 这里固定写成恢复训练的 step，避免沿用 on-policy 目录里更晚的 iteration。
+echo "${RESUME_STEP}" > "${OUTPUT_DIR}/latest_checkpointed_iteration.txt"
+
 # 若仅有更晚的 replay_buffer（如 405），裁剪前 RESUME_STEP 步轨迹
 if [[ ! -f "${SOURCE_REPLAY_BUFFER}" ]]; then
-  LATEST_BUFFER=$(ls -1 "${ONPOLICY_DIR}"/replay_buffer_*.pkl 2>/dev/null | sort -V | tail -1 || true)
-  if [[ -z "${LATEST_BUFFER}" ]]; then
+  # 01 脚本保存的文件名可能是 replay_buffer_101.pkl（因为 global_steps 从 1 开始）。
+  # 选择 >= RESUME_STEP 的最小 replay buffer，避免为了前 100 步误加载最新的 33GB+ 大文件。
+  SOURCE_CANDIDATE=$(
+    python3 - <<PY
+import glob
+import os
+
+resume_step = int("${RESUME_STEP}")
+candidates = []
+for path in glob.glob("${ONPOLICY_DIR}/replay_buffer_*.pkl"):
+    name = os.path.basename(path)
+    step_text = name[len("replay_buffer_"):-len(".pkl")]
+    if step_text.isdigit():
+        step = int(step_text)
+        if step >= resume_step:
+            candidates.append((step, path))
+if candidates:
+    print(min(candidates, key=lambda item: item[0])[1])
+PY
+  )
+  if [[ -z "${SOURCE_CANDIDATE}" ]]; then
     echo "Missing replay_buffer_*.pkl under ${ONPOLICY_DIR}"
     exit 1
   fi
-  echo "replay_buffer_${RESUME_STEP}.pkl not found; trimming from ${LATEST_BUFFER}"
+  echo "replay_buffer_${RESUME_STEP}.pkl not found; trimming from ${SOURCE_CANDIDATE}"
   python3 "${WORKING_ROOT_DIR}/scripts/trim_replay_buffer_by_step.py" \
-    --input "${LATEST_BUFFER}" \
+    --input "${SOURCE_CANDIDATE}" \
     --output "${OUTPUT_DIR}/replay_buffer_${RESUME_STEP}.pkl" \
     --max-step "${RESUME_STEP}"
   SOURCE_REPLAY_BUFFER="${OUTPUT_DIR}/replay_buffer_${RESUME_STEP}.pkl"
 else
   cp -f "${SOURCE_REPLAY_BUFFER}" "${OUTPUT_DIR}/replay_buffer_${RESUME_STEP}.pkl"
 fi
-
+echo "Resume from step ${RESUME_STEP} checkpoint."
 aime2024_test_path=${WORKING_ROOT_DIR}/data/aime2024x10/test.parquet
 aime2025_test_path=${WORKING_ROOT_DIR}/data/aime2025x10/test.parquet
 test_files="['${aime2024_test_path}', '${aime2025_test_path}']"
@@ -99,7 +131,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.kl_loss_coef=0.00 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=0.00 \
-    actor_rollout_ref.actor.policy_loss.loss_mode=vanilla \
+    actor_rollout_ref.actor.policy_loss.loss_mode=gdi_guided \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.fsdp_config.param_offload=True \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
@@ -130,7 +162,7 @@ python3 -m verl.trainer.main_ppo \
     trainer.do_async=False \
     trainer.stale_steps=0 \
     trainer.staleness_window=500 \
-    trainer.replay_sample_strategy=random \
+    trainer.replay_sample_strategy=fifo \
     trainer.save_replay_buffer=False \
     trainer.collect_replay_buffer=False \
     trainer.default_local_dir=${OUTPUT_DIR} \

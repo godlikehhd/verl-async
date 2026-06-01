@@ -500,6 +500,8 @@ class RayPPOTrainer:
         return batch_reward
 
     def _validate(self, merged: bool = False):
+        pure_replay = self.config.trainer.get("do_replay", False) and not self.config.trainer.get("do_async", False)
+
         data_source_lst = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
 
@@ -595,6 +597,9 @@ class RayPPOTrainer:
                 sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
 
             data_source_lst.append(test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0]))
+
+        if pure_replay:
+            self.checkpoint_manager.sleep_replicas()
 
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
 
@@ -1473,6 +1478,8 @@ class RayPPOTrainer:
         do_replay = self.config.trainer.get("do_replay", False)
         do_async = self.config.trainer.get("do_async", False)
         pure_replay = do_replay and not do_async
+        if pure_replay and not self.config.trainer.get("val_before_train", True):
+            self.checkpoint_manager.sleep_replicas()
         save_replay_buffer = self.config.trainer.get("save_replay_buffer", None)
         if save_replay_buffer is None:
             save_replay_buffer = (not do_replay) or do_async
@@ -1789,9 +1796,15 @@ class RayPPOTrainer:
                                 with marked_timer("save_checkpoint", timing_raw, color="green"):
                                     self._save_checkpoint()
 
+                            will_validate = self.config.trainer.test_freq > 0 and (
+                                is_last_step or self.global_steps % self.config.trainer.test_freq == 0
+                            )
+
                             # update weights from trainer to rollout
                             with marked_timer("update_weights", timing_raw, color="red"):
                                 self.checkpoint_manager.update_weights(self.global_steps)
+                                if pure_replay and not will_validate:
+                                    self.checkpoint_manager.sleep_replicas()
 
                             actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                             metrics.update(actor_output_metrics)
